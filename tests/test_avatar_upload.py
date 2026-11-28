@@ -73,6 +73,18 @@ static int home_profile_write_avatar_chunk(const uint8_t*,size_t n,bool first,bo
  if(last){assert(written==total);committed=true;}
  return ESP_OK;
 }
+#define HOME_ANIM_MAX_FRAMES 6
+#define HOME_ANIM_HEADER_BYTES 8
+#define HOME_ANIM_MIN_BYTES (HOME_ANIM_HEADER_BYTES + 2 * HOME_PORTRAIT_RGB565_BYTES)
+#define HOME_ANIM_MAX_BYTES (HOME_ANIM_HEADER_BYTES + HOME_ANIM_MAX_FRAMES * HOME_PORTRAIT_RGB565_BYTES)
+static int anim_aborts;
+static size_t anim_written;
+static void home_profile_abort_anim_upload(){++anim_aborts;anim_written=0;}
+static int home_profile_write_anim_chunk(const uint8_t*,size_t n,bool first,bool last,size_t total){
+ if(first)anim_written=0;anim_written+=n;
+ if(last){assert(anim_written==total);committed=true;}
+ return ESP_OK;
+}
 '''
 cases = r'''
 static void reset(std::vector<int> input={}){
@@ -95,6 +107,9 @@ int main(){
  if(!BASELINE){assert(aborts==1);assert(response.find("avatar_store")!=std::string::npos);assert(response.find("ESP_ERR_NO_MEM")!=std::string::npos);}
  reset();req.content_len=5000;handler_avatar_post(&req);assert(status==400&&reads==0);
  reset();authorized=false;req.content_len=HOME_AVATAR_BYTES;handler_avatar_post(&req);assert(status==401&&reads==0);
+ reset();req.content_len=HOME_ANIM_MIN_BYTES;handler_anim_post(&req);assert(status==200&&committed);
+ reset();req.content_len=HOME_ANIM_MIN_BYTES-1;handler_anim_post(&req);assert(status==400&&reads==0);
+ reset();authorized=false;req.content_len=HOME_ANIM_MIN_BYTES;handler_anim_post(&req);assert(status==401&&reads==0);
 #if TEST_AVATAR_GET
  reset();mock_rgb565_avatar=false;mock_color_avatar=false;get_sent_len=0;handler_avatar_get(&req);assert(get_sent_len==HOME_AVATAR_BYTES);
  reset();mock_rgb565_avatar=false;mock_color_avatar=true;get_sent_len=0;handler_avatar_get(&req);assert(get_sent_len==HOME_AVATAR_COLOR_BYTES);
