@@ -5,6 +5,7 @@
 #include "launcher/app_registry.h"
 #include "apps/home/home_clock.h"
 #include "bsp_display.h"
+#include "bsp_battery.h"
 #include "app_fonts.h"
 #include "ui_pixel.h"
 #include "ui/status_wifi.h"
