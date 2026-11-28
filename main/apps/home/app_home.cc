@@ -23,13 +23,11 @@
 //   左卡(104×202):人像区(96×140,头像经亮度阈值转 A8 单色) + 姓名 + 签名;
 //   右列(120 宽):点阵时钟卡(5×7 字模,每格画 4×4 光点) / 日期+城市+Wi-Fi 卡 /
 //                天气卡(单色图标 + 温度 + 短语 + 分隔线 + 风向·风级);
-//   底部:240×108 A8 艺术底图全宽出血(tools/gen_band_art.py 生成,内置两张,
-//        长按上键切换),电池悬浮在底图右上,按键提示压在底图下缘黑条上。
+//   底部:三行 MRZ 机读码 + 1px 细线,收口成护照资料页(已移除艺术底图)。
 //   美术显示走 LVGL A8 快速路径(alpha 蒙版 + image_recolor 纯色),已核对
 //   lv_draw_sw_img.c:233 与 lv_draw_sw_blend_to_rgb565.c。
 #include "apps/home/app_home.h"
 
-#include "apps/home/band_art.h"
 #include "apps/home/home_clock.h"
 #include "apps/home/home_profile.h"
 #include "apps/home/home_upload.h"
@@ -48,6 +46,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -75,7 +74,6 @@ constexpr char kTag[] = "app_home";
 #define kPhosDim (ui_theme_color_on_dark(UI_COLOR_TEXT_DIM))
 #define kPhosBorder (ui_theme_color_on_dark(UI_COLOR_BORDER))
 #define kClock (ui_theme_get() == UI_THEME_NEON || ui_theme_is_studio() ? UI_ACCENT : ui_theme_get() == UI_THEME_PLAYFUL ? ui_theme_color_on_dark(UI_COLOR_SECONDARY) : kPhos)
-#define kBand (ui_theme_get() == UI_THEME_NEON || ui_theme_is_studio() ? UI_SECONDARY : ui_theme_get() == UI_THEME_PLAYFUL ? ui_theme_color_on_dark(UI_COLOR_SUCCESS) : UI_AMBER)
 #define kTemperature (ui_theme_is_multicolor() ? ui_theme_color_on_dark(UI_COLOR_TERTIARY) : kPhos)
 #define kWeatherAccent (ui_theme_color_on_dark(ui_theme_get() == UI_THEME_NEON || ui_theme_is_studio() ? UI_COLOR_SUCCESS : UI_COLOR_ACCENT))
 
@@ -155,7 +153,45 @@ lv_image_dsc_t s_portrait_dsc;
 bool s_portrait_rgb565 = false;
 
 esp_err_t read_portrait(bool present) {
-    if (!present) return ESP_FAIL;
+    if (!present) {
+        s_anim_frames = 0;
+        return ESP_FAIL;
+    }
+    // 动图优先：帧数与静态人像共用同一块 RGB565 缓冲。
+    const uint8_t anim_frames = home_profile_anim_frames();
+    if (anim_frames > 0) {
+        s_portrait_rgb565 = true;
+        if (s_portrait_packed) {
+            free(s_portrait_packed);
+            s_portrait_packed = nullptr;
+        }
+        if (s_portrait_pixels && s_portrait_dsc.data_size != HOME_PORTRAIT_RGB565_BYTES) {
+            free(s_portrait_pixels);
+            s_portrait_pixels = nullptr;
+            s_portrait_dsc.data = nullptr;
+            s_portrait_dsc.data_size = 0;
+        }
+        if (!s_portrait_pixels) {
+            s_portrait_pixels = static_cast<uint8_t *>(malloc(HOME_PORTRAIT_RGB565_BYTES));
+            if (!s_portrait_pixels) return ESP_ERR_NO_MEM;
+        }
+        const esp_err_t err = home_profile_read_anim_frame(
+            s_portrait_pixels, HOME_PORTRAIT_RGB565_BYTES, 0);
+        if (err != ESP_OK) {
+            free(s_portrait_pixels);
+            s_portrait_pixels = nullptr;
+            s_portrait_dsc.data = nullptr;
+            s_portrait_dsc.data_size = 0;
+            return err;
+        }
+        s_portrait_dsc.data = s_portrait_pixels;
+        s_portrait_dsc.data_size = HOME_PORTRAIT_RGB565_BYTES;
+        s_anim_frames = anim_frames;
+        s_anim_index = 0;
+        s_anim_next_ms = 0;
+        return ESP_OK;
+    }
+    s_anim_frames = 0;
     if (home_profile_avatar_is_rgb565()) {
         s_portrait_rgb565 = true;
         if (s_portrait_packed) {
@@ -213,9 +249,14 @@ lv_obj_t *s_portrait_ph = nullptr;     // 无头像占位文字
 lv_obj_t *s_lbl_date = nullptr;
 lv_obj_t *s_wifi_bars[3] = {nullptr, nullptr, nullptr};
 ui_pixel_battery_t s_batt = {nullptr, nullptr};
-lv_obj_t *s_band_img = nullptr;        // 底部艺术底图
 bool s_share_visible = false;
 uint8_t s_share_index = 0;
+
+// 动图头像：所有帧共用 s_portrait_pixels，按 ~5fps 循环读取，不额外占堆。
+uint8_t s_anim_frames = 0;
+uint8_t s_anim_index = 0;
+bool s_anim_paused = false;
+int64_t s_anim_next_ms = 0;
 
 // ---- 像素点阵时钟:4 个数字槽 + 冒号槽(槽 2),5×7 字模,每格一个 4×4 光点 ----
 lv_obj_t *s_clk_slots[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -233,11 +274,8 @@ lv_obj_t *s_lbl_humidity = nullptr;  // 湿度 (网格第 1 行左)
 lv_obj_t *s_lbl_wind = nullptr;      // 风向 (网格第 1 行右)
 lv_obj_t *s_lbl_feels = nullptr;     // 体感 (网格第 2 行左)
 lv_obj_t *s_lbl_stat = nullptr;      // 状态 (网格第 2 行右)
+lv_obj_t *s_lbl_mrz = nullptr;       // 底部三行 MRZ 机读码
 lv_obj_t *s_lbl_footer = nullptr;
-
-// 底部艺术底图:0=城市夜景 1=山湖月色(均内置 flash);将来可扩展用户上传槽。
-uint8_t s_band_index = 0;
-lv_image_dsc_t s_band_dsc[2];
 
 // Weather artwork is drawn in the existing zone; no retained blocks or bitmap.
 uint16_t s_wicon_code = 0;
@@ -729,13 +767,75 @@ void update_footer_label() {
         footer_set("Open-Meteo/CAMS 估算", &buddy_font_16, kPhos);
         return;
     }
+    if (s_anim_paused && s_anim_frames > 1) {
+        footer_set("动图暂停 · 长按上继续", &buddy_font_16, kPhos);
+        return;
+    }
     footer_set("上名片 · 下详情 · 确定应用", &buddy_font_16, kPhosDim);
+}
+
+// 三行机读码：姓名只接受 ASCII，中文名回退 TRAVELER；第二行用设备 Wi-Fi
+// MAC 作为护照号，第三行用当天日期。24 字符/行，保持真护照 MRZ 的密度。
+void update_mrz() {
+    if (!s_lbl_mrz) return;
+    home_profile_t prof;
+    home_profile_get(&prof);
+
+    char l1[25];
+    std::memset(l1, '<', 24);
+    l1[24] = 0;
+    std::memcpy(l1, "P<CHN", 5);
+    bool ascii = prof.name[0] != 0;
+    for (const char *c = prof.name; *c; ++c) {
+        if (static_cast<unsigned char>(*c) >= 0x80) {
+            ascii = false;
+            break;
+        }
+    }
+    size_t out = 5;
+    if (ascii) {
+        for (const char *c = prof.name; *c && out < 24; ++c) {
+            char ch = *c;
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) ch = '<';
+            l1[out++] = ch;
+        }
+    } else {
+        const char *fallback = "TRAVELER";
+        for (const char *c = fallback; *c && out < 24; ++c) l1[out++] = *c;
+    }
+
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    char l2[25];
+    std::snprintf(l2, sizeof(l2), "PS%02X%02X%02X%02X%02X%02X",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    for (size_t i = std::strlen(l2); i < 24; ++i) l2[i] = '<';
+    l2[24] = 0;
+
+    char date[7] = "000000";
+    if (home_clock_valid()) {
+        const std::time_t now = std::time(nullptr);
+        struct tm tmv;
+        localtime_r(&now, &tmv);
+        std::snprintf(date, sizeof(date), "%02d%02d%02d", (tmv.tm_year + 1900) % 100,
+                      tmv.tm_mon + 1, tmv.tm_mday);
+    }
+    char l3[25];
+    std::memset(l3, '<', 24);
+    l3[24] = 0;
+    std::memcpy(l3, date, 6);
+
+    char text[80];
+    std::snprintf(text, sizeof(text), "%s\n%s\n%s", l1, l2, l3);
+    lv_label_set_text(s_lbl_mrz, text);
 }
 
 void apply_profile(const home_profile_t *prof) {
     lv_label_set_text(s_lbl_name, prof->name[0] ? prof->name : "未设置姓名");
     lv_label_set_text(s_lbl_sig, prof->signature[0] ? prof->signature : "未设置签名");
     refresh_weather_ui();
+    update_mrz();
 }
 
 lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color,
@@ -747,45 +847,16 @@ lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color,
     return label;
 }
 
-// Passport paper details are drawn on demand without retained child objects.
+// 护照资料页：只用 1px 细线和照片边框分隔字段，不再用填充卡片/装饰色块。
 void draw_passport_details(lv_event_t *event) {
     pixel_scene::Ink ink(event);
-    // Open portrait and perforated seam replace retained decoration objects.
-    const uint32_t surface = ui_theme_color_on_dark(UI_COLOR_SURFACE);
-    const bool studio = ui_theme_is_studio();
-    if (studio) {
-        ink.rbox(116, 32, 118, 93, surface, 8, kPhosBorder, 1);
-        ink.rbox(116, 128, 118, 108, surface, 8, kPhosBorder, 1);
-    } else {
-        ink.box(116, 32, 118, 93, surface);
-        ink.box(116, 128, 118, 108, surface);
-    }
-    // 9x12 outlined map pin: stepped crown, open center and tapered tip.
-    // Center y=110.5 matches the visible city glyphs (y=104..117).
-    // Draw with the page, avoiding two retained decoration objects.
-    const uint32_t pin = studio ? UI_SECONDARY : kPhos;
-    ink.box(kInfoLeft + 2, 105, 5, 1, pin);
-    ink.box(kInfoLeft + 1, 106, 1, 1, pin); ink.box(kInfoLeft + 7, 106, 1, 1, pin);
-    ink.box(kInfoLeft + 0, 107, 1, 4, pin); ink.box(kInfoLeft + 8, 107, 1, 4, pin);
-    ink.box(kInfoLeft + 3, 108, 3, 2, kPhosDim);
-    ink.box(kInfoLeft + 1, 111, 1, 1, pin); ink.box(kInfoLeft + 7, 111, 1, 1, pin);
-    ink.box(kInfoLeft + 2, 112, 1, 1, pin); ink.box(kInfoLeft + 6, 112, 1, 1, pin);
-    ink.box(kInfoLeft + 3, 113, 1, 1, pin); ink.box(kInfoLeft + 5, 113, 1, 1, pin);
-    ink.box(kInfoLeft + 4, 114, 1, 3, pin);
-    for (int y = 34; y < 234; y += 8) ink.box(110, y, 1, 3, kPhosBorder);
-    ink.box(14, 32, 14, 2, kPhosBorder); ink.box(14, 32, 2, 12, kPhosBorder);
-    ink.box(88, 158, 14, 2, kPhosBorder); ink.box(100, 148, 2, 12, kPhosBorder);
-    if (studio) {
-        ink.rbox(14, 172, 22, 3, UI_ACCENT, 1);
-        ink.rbox(40, 172, 12, 3, UI_SECONDARY, 1);
-        ink.rbox(56, 172, 8, 3, UI_TERTIARY, 1);
-        ink.box(68, 173, 34, 1, kPhosBorder);
-    } else {
-        ink.box(14, 172, 24, 2, kPhos);
-        ink.box(42, 172, 60, 1, kPhosBorder);
-    }
-    for (int i = 0; i < 18; ++i) ink.box(14 + i * 5, 226, i % 3 ? 1 : 2, i % 4 ? 5 : 8, kPhosBorder);
-    ink.box(120, 162, 110, 1, kPhosBorder);
+    const uint32_t rule = kPhosBorder;
+    ink.frame(11, 29, 98, 140, rule);   // 96×138 人像的 1px 外框
+    ink.box(112, 30, 1, 205, rule);     // 左右分栏
+    ink.box(118, 126, 110, 1, rule);    // 城市 / 气象分隔
+    ink.box(14, 202, 90, 1, rule);      // 姓名与签名之间的字段线
+    ink.box(14, 226, 90, 1, rule);      // 签名下沿
+    ink.box(12, 236, 216, 1, rule);     // MRZ 上沿
 }
 
 void create_ui() {
@@ -857,8 +928,8 @@ void create_ui() {
 
     // Four clear pixels separate the outlined pin from the city name.
     s_lbl_city = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_lbl_city, 131, 102);
-    lv_obj_set_size(s_lbl_city, 93, 20);
+    lv_obj_set_pos(s_lbl_city, 118, 102);
+    lv_obj_set_size(s_lbl_city, 110, 20);
     lv_label_set_long_mode(s_lbl_city, LV_LABEL_LONG_MODE_DOTS);
 
     // ---- 右下环境气象区 (x114..234, y124..236: 经典三行大字版式) ----
@@ -902,11 +973,14 @@ void create_ui() {
     lv_label_set_text(s_lbl_stat, "PM2.5 --");
     ui_pixel_label_set_text(s_lbl_wind, "风向 --");
 
-    // ---- 底部艺术底图 (y240..320):A8 alpha 图 + 磷光绿 recolor,全宽出血 ----
-    s_band_img = lv_image_create(s_screen);
-    lv_image_set_src(s_band_img, &s_band_dsc[s_band_index]);
-    lv_obj_set_pos(s_band_img, 0, 240);
-    lv_obj_set_style_image_recolor(s_band_img, lv_color_hex(kBand), 0);
+    // ---- 底部三行机读码 (MRZ):护照资料页的收口,替代原来的艺术底图 ----
+    s_lbl_mrz = make_label(s_screen, &lv_font_montserrat_14, kPhosDim, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_pos(s_lbl_mrz, 12, 238);
+    lv_obj_set_size(s_lbl_mrz, 216, 50);
+    lv_obj_set_style_text_letter_space(s_lbl_mrz, 1, 0);
+    lv_obj_set_style_text_line_space(s_lbl_mrz, 1, 0);
+    lv_label_set_long_mode(s_lbl_mrz, LV_LABEL_LONG_MODE_CLIP);
+    lv_label_set_text(s_lbl_mrz, "P<CHN<<<<<<<<<<<<<<<<<<<\nPS????????????<<<<<<<<<<\n000000<<<<<<<<<<<<<<<<<<");
 
     // ---- 按键提示:底黑条 + 1px 细分隔线 + 提拉 6px 安全边距 ----
     px_block(s_screen, 0, 292, 240, 1, kPhosBorder);
@@ -1098,12 +1172,17 @@ void toggle_share_view() {
     }
 }
 
-// 长按上键:循环切换底部艺术底图(城市夜景 → 山湖月色;将来加入用户上传槽)。
-void band_art_next(void) {
-    s_band_index = (s_band_index + 1) % 2;
-    if (s_band_img) {
-        lv_image_set_src(s_band_img, &s_band_dsc[s_band_index]);
+// 长按上键:有动图时暂停/继续，没有动图时手动刷新天气。
+void toggle_anim_or_weather() {
+    if (s_anim_frames > 1) {
+        s_anim_paused = !s_anim_paused;
+        s_anim_next_ms = 0;
+        bsp_lvgl_lock(-1);
+        update_footer_label();
+        bsp_lvgl_unlock();
+        return;
     }
+    s_force_weather.store(true);
 }
 
 void home_task(void *arg) {
@@ -1231,10 +1310,26 @@ void home_task(void *arg) {
             upload_started_ms = 0;
         }
 
-        // 1s 周期拆成 10×100ms:stop() 后 ≤100ms 内退出任务,应用切换不再
-        // 等满一秒 —— 切入小智/收音机时的过渡黑屏时间显著缩短。
-        for (int i = 0; i < 10 && s_home_active.load(); ++i) {
-            vTaskDelay(pdMS_TO_TICKS(100));
+        // 1s 周期拆成 5×200ms：动图头像 5fps 循环，stop() 后 ≤200ms 退出任务。
+        for (int i = 0; i < 5 && s_home_active.load(); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            if (s_anim_frames <= 1 || s_anim_paused || s_share_visible ||
+                !app_registry_screen_is_on()) continue;
+            const int64_t tick_ms = esp_timer_get_time() / 1000;
+            if (tick_ms < s_anim_next_ms) continue;
+            s_anim_next_ms = tick_ms + 200;
+            const uint8_t next = static_cast<uint8_t>((s_anim_index + 1) % s_anim_frames);
+            if (!s_portrait_pixels ||
+                home_profile_read_anim_frame(s_portrait_pixels, HOME_PORTRAIT_RGB565_BYTES,
+                                             next) != ESP_OK) continue;
+            s_anim_index = next;
+            if (bsp_lvgl_lock(1000)) {
+                if (s_ui_alive.load() && s_avatar_img) {
+                    lv_image_cache_drop(&s_portrait_dsc);
+                    lv_obj_invalidate(s_avatar_img);
+                }
+                bsp_lvgl_unlock();
+            }
         }
     }
 
@@ -1259,19 +1354,6 @@ void home_init() {
     s_portrait_dsc.header.stride = HOME_PORTRAIT_W / 2;
     s_portrait_dsc.data_size = HOME_PORTRAIT_I4_BYTES;
     s_portrait_dsc.data = s_portrait_pixels;
-
-    // 内置底图(A8,数据在 flash,零 RAM 占用)
-    const uint8_t *band_data[2] = {kBandArtCity, kBandArtMountain};
-    for (int i = 0; i < 2; ++i) {
-        s_band_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_band_dsc[i].header.cf = LV_COLOR_FORMAT_A8;
-        s_band_dsc[i].header.flags = 0;
-        s_band_dsc[i].header.w = BAND_ART_W;
-        s_band_dsc[i].header.h = BAND_ART_H;
-        s_band_dsc[i].header.stride = BAND_ART_W;
-        s_band_dsc[i].data_size = BAND_ART_W * BAND_ART_H;
-        s_band_dsc[i].data = band_data[i];
-    }
 
     ESP_LOGI(kTag, "Home app subsystems ready");
 }
@@ -1352,7 +1434,6 @@ void home_stop() {
     s_lbl_date = nullptr;
     for (lv_obj_t *&bar : s_wifi_bars) bar = nullptr;
     s_batt = {nullptr, nullptr};
-    s_band_img = nullptr;
     for (lv_obj_t *&slot : s_clk_slots) slot = nullptr;
     for (lv_obj_t *&dot : s_clk_colon) dot = nullptr;
     std::memset(s_clk_slot_char, 0, sizeof(s_clk_slot_char));
@@ -1388,6 +1469,10 @@ void home_stop() {
     free(s_portrait_packed);
     s_portrait_packed = nullptr;
     s_portrait_rgb565 = false;
+    s_anim_frames = 0;
+    s_anim_index = 0;
+    s_anim_paused = false;
+    s_anim_next_ms = 0;
     s_portrait_dsc.data_size = 0;
     ESP_LOGI(kTag, "Home app stopped. Free heap: %u KB",
              (unsigned)(esp_get_free_heap_size() / 1024));
@@ -1402,12 +1487,10 @@ void home_on_key(uint8_t btn, app_btn_event_t event, uint16_t mv) {
         return;
     }
 
-    // 长按 UP = 切换底部艺术底图。
+    // 长按 UP = 暂停/继续动图头像（没有动图时刷新天气）。
     if (btn == BSP_BTN_UP && event == BTN_EVT_LONG) {
         if (s_share_visible) return;
-        bsp_lvgl_lock(-1);
-        band_art_next();
-        bsp_lvgl_unlock();
+        toggle_anim_or_weather();
         return;
     }
 

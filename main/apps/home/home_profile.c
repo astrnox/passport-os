@@ -304,8 +304,8 @@ static const char *avatar_path(void) {
 bool home_profile_has_avatar(void) {
     if (storage_busy() || avatar_load() != ESP_OK) return false;
     struct stat st;
-    return stat(avatar_path(), &st) == 0 &&
-        home_portrait_upload_size(st.st_size);
+    if (stat(avatar_path(), &st) == 0 && home_portrait_upload_size(st.st_size)) return true;
+    return home_profile_anim_frames() > 0;
 }
 
 bool home_profile_avatar_is_rgb565(void) {
@@ -496,10 +496,133 @@ esp_err_t home_profile_write_avatar_chunk(const uint8_t *data, size_t len,
         return avatar_save_failure(stage, err, 0);
     }
     s_avatar_bank = s_avatar_upload_bank;
+    // 新的静态人像优先：删掉动图文件，避免首页仍循环旧 GIF 帧。
+    remove(SPIFFS_BASE "/avatar_anim.bin");
     portENTER_CRITICAL(&s_mux);
     s_version++;
     portEXIT_CRITICAL(&s_mux);
     ESP_LOGI(TAG, "Avatar stored (%u bytes, bank %d)", (unsigned)s_avatar_written, s_avatar_bank);
+    return ESP_OK;
+}
+
+// ---- 动图头像（GIF 上传，2~6 帧 RGB565） ----
+#define ANIM_PATH SPIFFS_BASE "/avatar_anim.bin"
+#define ANIM_TMP_PATH SPIFFS_BASE "/avatar_anim.tmp"
+static FILE *s_anim_stream;
+static size_t s_anim_written, s_anim_expected;
+
+static bool anim_header_valid(const uint8_t *h, size_t total) {
+    if (!h || total < HOME_ANIM_MIN_BYTES || total > HOME_ANIM_MAX_BYTES) return false;
+    const uint8_t frames = h[5];
+    return h[0] == 'P' && h[1] == 'A' && h[2] == 'N' && h[3] == 'M' &&
+        h[4] == 1 && frames >= 2 && frames <= HOME_ANIM_MAX_FRAMES && !h[6] && !h[7] &&
+        total == HOME_ANIM_HEADER_BYTES + (size_t)frames * HOME_PORTRAIT_RGB565_BYTES;
+}
+
+uint8_t home_profile_anim_frames(void) {
+    if (storage_busy() || ensure_spiffs() != ESP_OK) return 0;
+    struct stat st;
+    if (stat(ANIM_PATH, &st) != 0) return 0;
+    FILE *fp = fopen(ANIM_PATH, "rb");
+    if (!fp) return 0;
+    uint8_t h[HOME_ANIM_HEADER_BYTES];
+    const bool ok = fread(h, 1, sizeof(h), fp) == sizeof(h) &&
+        anim_header_valid(h, (size_t)st.st_size);
+    fclose(fp);
+    return ok ? h[5] : 0;
+}
+
+esp_err_t home_profile_read_anim_frame(uint8_t *dst, size_t cap, uint8_t index) {
+    if (!dst || cap < HOME_PORTRAIT_RGB565_BYTES) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = ensure_spiffs();
+    if (err != ESP_OK) return err;
+    struct stat st;
+    if (stat(ANIM_PATH, &st) != 0) return ESP_ERR_NOT_FOUND;
+    FILE *fp = fopen(ANIM_PATH, "rb");
+    if (!fp) return ESP_ERR_NOT_FOUND;
+    uint8_t h[HOME_ANIM_HEADER_BYTES];
+    if (fread(h, 1, sizeof(h), fp) != sizeof(h) ||
+        !anim_header_valid(h, (size_t)st.st_size) || index >= h[5] ||
+        fseek(fp, (long)(HOME_ANIM_HEADER_BYTES +
+               (size_t)index * HOME_PORTRAIT_RGB565_BYTES), SEEK_SET) != 0 ||
+        fread(dst, 1, HOME_PORTRAIT_RGB565_BYTES, fp) != HOME_PORTRAIT_RGB565_BYTES) {
+        fclose(fp);
+        return ESP_FAIL;
+    }
+    fclose(fp);
+    return ESP_OK;
+}
+
+void home_profile_abort_anim_upload(void) {
+    if (s_anim_stream) {
+        fclose(s_anim_stream);
+        s_anim_stream = NULL;
+        remove(ANIM_TMP_PATH);
+    }
+}
+
+esp_err_t home_profile_write_anim_chunk(const uint8_t *data, size_t len,
+                                        bool first, bool last, size_t total_bytes) {
+    if ((!data && len) || total_bytes < HOME_ANIM_MIN_BYTES ||
+        total_bytes > HOME_ANIM_MAX_BYTES ||
+        (total_bytes - HOME_ANIM_HEADER_BYTES) % HOME_PORTRAIT_RGB565_BYTES)
+        return ESP_ERR_INVALID_SIZE;
+    esp_err_t err = ensure_spiffs();
+    if (err != ESP_OK) return err;
+
+    if (first) {
+        home_profile_abort_anim_upload();
+        s_anim_stream = fopen(ANIM_TMP_PATH, "wb");
+        if (!s_anim_stream) return ESP_FAIL;
+        s_anim_expected = total_bytes;
+        s_anim_written = 0;
+    }
+    if (!s_anim_stream || total_bytes != s_anim_expected) {
+        home_profile_abort_anim_upload();
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (len > s_anim_expected - s_anim_written) {
+        home_profile_abort_anim_upload();
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (len && fwrite(data, 1, len, s_anim_stream) != len) {
+        home_profile_abort_anim_upload();
+        return ESP_FAIL;
+    }
+    s_anim_written += len;
+    if (!last) return ESP_OK;
+    if (s_anim_written != s_anim_expected) {
+        home_profile_abort_anim_upload();
+        return ESP_ERR_INVALID_SIZE;
+    }
+    const int flushed = fflush(s_anim_stream);
+    const int closed = fclose(s_anim_stream);
+    s_anim_stream = NULL;
+    if (flushed || closed) {
+        remove(ANIM_TMP_PATH);
+        return ESP_FAIL;
+    }
+
+    struct stat st;
+    uint8_t h[HOME_ANIM_HEADER_BYTES];
+    FILE *check = fopen(ANIM_TMP_PATH, "rb");
+    const bool valid = check && fread(h, 1, sizeof(h), check) == sizeof(h) &&
+        stat(ANIM_TMP_PATH, &st) == 0 && anim_header_valid(h, (size_t)st.st_size);
+    if (check) fclose(check);
+    if (!valid) {
+        remove(ANIM_TMP_PATH);
+        return ESP_ERR_INVALID_ARG;
+    }
+    remove(ANIM_PATH);
+    if (rename(ANIM_TMP_PATH, ANIM_PATH) != 0) {
+        remove(ANIM_TMP_PATH);
+        return ESP_FAIL;
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_version++;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGI(TAG, "Animated avatar stored (%u frames, %u bytes)",
+             (unsigned)h[5], (unsigned)s_anim_written);
     return ESP_OK;
 }
 

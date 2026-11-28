@@ -7,7 +7,20 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+
+
+
 #include "apps/home/home_portrait.h"
+
+// 动图头像：最多 6 帧 RGB565，帧头 8 字节（"PANM" + 版本 + 帧数 + 保留）。
+// 网页端解码 GIF 后按 96×138 逐帧缩放并转成 RGB565，设备端顺序落盘。
+#define HOME_ANIM_MAX_FRAMES 6
+#define HOME_ANIM_HEADER_BYTES 8
+#define HOME_ANIM_MIN_BYTES (HOME_ANIM_HEADER_BYTES + 2 * HOME_PORTRAIT_RGB565_BYTES)
+#define HOME_ANIM_MAX_BYTES (HOME_ANIM_HEADER_BYTES + \
+    HOME_ANIM_MAX_FRAMES * HOME_PORTRAIT_RGB565_BYTES)
+
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -71,6 +84,14 @@ esp_err_t home_profile_read_avatar_rgb565(uint8_t *dst, size_t cap, uint32_t bg_
 esp_err_t home_profile_write_avatar_chunk(const uint8_t *data, size_t len,
                                           bool first, bool last, size_t total_bytes);
 void home_profile_abort_avatar_upload(void);
+
+// 动图头像（GIF 上传）。frames 为 0 表示没有动图；读取第 index 帧需
+// HOME_PORTRAIT_RGB565_BYTES 字节缓冲。调用方不得持有 LVGL 锁。
+uint8_t home_profile_anim_frames(void);
+esp_err_t home_profile_read_anim_frame(uint8_t *dst, size_t cap, uint8_t index);
+esp_err_t home_profile_write_anim_chunk(const uint8_t *data, size_t len,
+                                        bool first, bool last, size_t total_bytes);
+void home_profile_abort_anim_upload(void);
 
 bool home_profile_has_share_image(void);
 const char *home_profile_share_image_path(void);

@@ -126,6 +126,7 @@ static esp_err_t handler_profile_get(httpd_req_t *req) {
     cJSON_AddStringToObject(root, "radio_city", profile.radio_city);
     cJSON_AddStringToObject(root, "country_code", profile.country_code);
     cJSON_AddBoolToObject(root, "avatar", home_profile_has_avatar());
+    cJSON_AddNumberToObject(root, "avatar_anim", home_profile_anim_frames());
     cJSON *palette = cJSON_AddArrayToObject(root, "portrait_palette");
     for (uint8_t level = 0; level < 4; ++level)
         cJSON_AddItemToArray(palette, cJSON_CreateNumber(ui_theme_portrait_color(level)));
@@ -383,6 +384,45 @@ static esp_err_t handler_avatar_post(httpd_req_t *req) {
             ESP_LOGW(TAG, "Avatar store rejected: received=%u/%u err=%s",
                      (unsigned)(total - remaining), (unsigned)total, esp_err_to_name(err));
             return send_avatar_upload_error(req, "avatar_store", err);
+        }
+    }
+    return send_json(req, 200, "{\"ok\":true}");
+}
+
+static esp_err_t handler_anim_post(httpd_req_t *req) {
+    if (!token_ok(req)) return send_json(req, 401, "{\"error\":\"unauthorized\"}");
+    const size_t total = (size_t)req->content_len;
+    if (total < HOME_ANIM_MIN_BYTES || total > HOME_ANIM_MAX_BYTES ||
+        (total - HOME_ANIM_HEADER_BYTES) % HOME_PORTRAIT_RGB565_BYTES) {
+        ESP_LOGW(TAG, "Animated avatar wrong content-length %d", (int)req->content_len);
+        return send_avatar_upload_error(req, "avatar_anim_size", ESP_ERR_INVALID_SIZE);
+    }
+    char chunk[512];
+    size_t remaining = total;
+    bool first = true;
+    const int64_t deadline = esp_timer_get_time() + 20000000;
+    while (remaining > 0) {
+        int n = esp_timer_get_time() < deadline
+            ? httpd_req_recv(req, chunk, remaining < sizeof(chunk) ? remaining : sizeof(chunk))
+            : HTTPD_SOCK_ERR_TIMEOUT;
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && esp_timer_get_time() < deadline) continue;
+        if (n <= 0) {
+            home_profile_abort_anim_upload();
+            ESP_LOGW(TAG, "Anim avatar recv aborted: received=%u/%u socket=%d",
+                     (unsigned)(total - remaining), (unsigned)total, n);
+            return send_avatar_upload_error(req, "avatar_anim_recv", n == HTTPD_SOCK_ERR_TIMEOUT
+                ? ESP_ERR_TIMEOUT : ESP_FAIL);
+        }
+        if ((size_t)n > remaining) n = (int)remaining;
+        remaining -= (size_t)n;
+        const esp_err_t err = home_profile_write_anim_chunk(
+            reinterpret_cast<const uint8_t *>(chunk), (size_t)n, first, remaining == 0, total);
+        first = false;
+        if (err != ESP_OK) {
+            home_profile_abort_anim_upload();
+            ESP_LOGW(TAG, "Anim avatar store rejected: received=%u/%u err=%s",
+                     (unsigned)(total - remaining), (unsigned)total, esp_err_to_name(err));
+            return send_avatar_upload_error(req, "avatar_anim_store", err);
         }
     }
     return send_json(req, 200, "{\"ok\":true}");
@@ -663,6 +703,7 @@ esp_err_t home_upload_start(void) {
     const httpd_uri_t profile_post = {"/api/profile", HTTP_POST, handler_profile_post, NULL};
     const httpd_uri_t avatar_post = {"/api/avatar", HTTP_POST, handler_avatar_post, NULL};
     const httpd_uri_t avatar_get = {"/api/avatar", HTTP_GET, handler_avatar_get, NULL};
+    const httpd_uri_t anim_post = {"/api/avatar_anim", HTTP_POST, handler_anim_post, NULL};
     const httpd_uri_t share_post = {"/api/share", HTTP_POST, handler_share_post, NULL};
     const httpd_uri_t share_get = {"/api/share", HTTP_GET, handler_share_get, NULL};
     const httpd_uri_t cards_get = {"/api/cards", HTTP_GET, handler_cards_get, NULL};
@@ -681,6 +722,7 @@ esp_err_t home_upload_start(void) {
     struct { const httpd_uri_t *uri; const char *name; } routes[] = {
         {&index_uri, "/"}, {&cities_uri, "GET /api/cities"}, {&profile_get, "GET /api/profile"},
         {&profile_post, "POST /api/profile"}, {&avatar_post, "POST /api/avatar"}, {&avatar_get, "GET /api/avatar"},
+        {&anim_post, "POST /api/avatar_anim"},
         {&share_post, "POST /api/share"},
         {&share_get, "GET /api/share"}, {&cards_get, "GET /api/cards"}, {&cards_post, "POST /api/cards"},
         {&setup_uri, "GET /api/setup"}, {&networks_uri, "GET /api/networks"},
@@ -710,6 +752,7 @@ void home_upload_stop(void) {
     if (!s_server) return;
     httpd_stop(s_server); // 内部 join 处理器任务后释放
     home_profile_abort_avatar_upload();
+    home_profile_abort_anim_upload();
     home_profile_abort_card_upload();
     s_server = NULL;
     while (s_network_state.load() == 1) vTaskDelay(pdMS_TO_TICKS(20));
