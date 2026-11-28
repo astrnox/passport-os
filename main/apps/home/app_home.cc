@@ -818,8 +818,15 @@ void update_mrz() {
         const std::time_t now = std::time(nullptr);
         struct tm tmv;
         localtime_r(&now, &tmv);
-        std::snprintf(date, sizeof(date), "%02d%02d%02d", (tmv.tm_year + 1900) % 100,
-                      tmv.tm_mon + 1, tmv.tm_mday);
+        const unsigned yy = static_cast<unsigned>((tmv.tm_year + 1900) % 100);
+        const unsigned mm = static_cast<unsigned>(tmv.tm_mon + 1);
+        const unsigned dd = static_cast<unsigned>(tmv.tm_mday);
+        date[0] = static_cast<char>('0' + yy / 10);
+        date[1] = static_cast<char>('0' + yy % 10);
+        date[2] = static_cast<char>('0' + mm / 10);
+        date[3] = static_cast<char>('0' + mm % 10);
+        date[4] = static_cast<char>('0' + dd / 10);
+        date[5] = static_cast<char>('0' + dd % 10);
     }
     char l3[25];
     std::memset(l3, '<', 24);

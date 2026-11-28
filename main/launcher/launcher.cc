@@ -492,10 +492,15 @@ void update_selection(bool animate) {
 
     const passport_app_t *app = app_registry_get_by_index(s_selected_index);
     ui_pixel_label_set_text(s_title, app && app->name ? app->name : "");
-    char text[16];
-    std::snprintf(text, sizeof(text), "%02u / %02u",
-                  static_cast<unsigned>(s_selected_index + 1),
-                  static_cast<unsigned>(s_tile_count));
+    char text[8];
+    const unsigned sel = static_cast<unsigned>(s_selected_index + 1);
+    const unsigned total = static_cast<unsigned>(s_tile_count);
+    text[0] = static_cast<char>('0' + (sel / 10) % 10);
+    text[1] = static_cast<char>('0' + sel % 10);
+    text[2] = ' '; text[3] = '/'; text[4] = ' ';
+    text[5] = static_cast<char>('0' + (total / 10) % 10);
+    text[6] = static_cast<char>('0' + total % 10);
+    text[7] = 0;
     ui_pixel_label_set_text(s_counter, text);
 }
 
