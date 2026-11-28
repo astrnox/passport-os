@@ -152,6 +152,12 @@ uint8_t *s_portrait_pixels = nullptr;
 lv_image_dsc_t s_portrait_dsc;
 bool s_portrait_rgb565 = false;
 
+// 动图头像：所有帧共用 s_portrait_pixels，按 ~5fps 循环读取，不额外占堆。
+uint8_t s_anim_frames = 0;
+uint8_t s_anim_index = 0;
+bool s_anim_paused = false;
+int64_t s_anim_next_ms = 0;
+
 esp_err_t read_portrait(bool present) {
     if (!present) {
         s_anim_frames = 0;
@@ -251,12 +257,6 @@ lv_obj_t *s_wifi_bars[3] = {nullptr, nullptr, nullptr};
 ui_pixel_battery_t s_batt = {nullptr, nullptr};
 bool s_share_visible = false;
 uint8_t s_share_index = 0;
-
-// 动图头像：所有帧共用 s_portrait_pixels，按 ~5fps 循环读取，不额外占堆。
-uint8_t s_anim_frames = 0;
-uint8_t s_anim_index = 0;
-bool s_anim_paused = false;
-int64_t s_anim_next_ms = 0;
 
 // ---- 像素点阵时钟:4 个数字槽 + 冒号槽(槽 2),5×7 字模,每格一个 4×4 光点 ----
 lv_obj_t *s_clk_slots[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -980,7 +980,7 @@ void create_ui() {
     lv_obj_set_style_text_letter_space(s_lbl_mrz, 1, 0);
     lv_obj_set_style_text_line_space(s_lbl_mrz, 1, 0);
     lv_label_set_long_mode(s_lbl_mrz, LV_LABEL_LONG_MODE_CLIP);
-    lv_label_set_text(s_lbl_mrz, "P<CHN<<<<<<<<<<<<<<<<<<<\nPS????????????<<<<<<<<<<\n000000<<<<<<<<<<<<<<<<<<");
+    lv_label_set_text(s_lbl_mrz, "");
 
     // ---- 按键提示:底黑条 + 1px 细分隔线 + 提拉 6px 安全边距 ----
     px_block(s_screen, 0, 292, 240, 1, kPhosBorder);
