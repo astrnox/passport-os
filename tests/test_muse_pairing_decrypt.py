@@ -89,6 +89,8 @@ with tempfile.TemporaryDirectory() as tmp:
     file = Path(tmp) / 'decrypt.c'
     file.write_text(prelude + decrypt + cases)
     cjson = Path('/opt/esp-idf/components/json/cJSON')
+    if not (cjson / 'cJSON.c').is_file():
+        cjson = Path(__file__).resolve().parents[1] / 'tests/vendor/cjson'
     binary = file.with_suffix('')
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-I' + str(cjson), str(file),
