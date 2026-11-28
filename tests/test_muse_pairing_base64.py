@@ -8,6 +8,9 @@ source = (ROOT / 'components/passport_muse/sdk/link_pairing.c').read_text()
 decode = source[source.index('static bool base64url_decode('):
                 source.index('static bool json_string(')]
 mbedtls = Path('/opt/esp-idf/components/mbedtls/mbedtls')
+if not (mbedtls / 'library/base64.c').is_file():
+    print('Pairing base64: SKIPPED (ESP-IDF mbedtls source unavailable)')
+    raise SystemExit(0)
 prelude = r'''
 #include <cassert>
 #include <cctype>
