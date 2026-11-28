@@ -13,14 +13,25 @@
 #include "lvgl.h"
 
 #include <cstdio>
-#include <initializer_list>
+#include <cstdint>
 
 static const char *TAG = "launcher";
 
 namespace {
 
-constexpr int kIconSize = 88;
-constexpr int kTitleY = 110;
+// 抽屉改成 3 列 × 4 行图标网格，参考社区「百宝袋」的切换方式：一屏看全，
+// 上下键线性移动，跨页时整页平滑滑动。图标仍用 17×17 字形，只是按 2px 格绘制。
+constexpr int kCols = 3;
+constexpr int kRows = 4;
+constexpr int kPageSize = kCols * kRows;
+constexpr int kMaxTiles = 16;
+constexpr int kTileW = 68;
+constexpr int kTileH = 54;
+constexpr int kTileStepX = 72;
+constexpr int kTileStepY = 58;
+constexpr int kGridX = 14;
+constexpr int kGridY = 30;
+constexpr int kPageWidth = 240;
 
 // 旅行仪器配色:与首页(app_home.cc)完全同源,风格统一。
 #define kBg (UI_BG)          // 屏底炭黑
@@ -31,52 +42,85 @@ constexpr int kTitleY = 110;
 #define kStatus (ui_theme_is_multicolor() ? UI_TEXT : kPhos)
 
 lv_obj_t *s_screen;
-lv_obj_t *s_card;
-lv_obj_t *s_previous, *s_next;
-lv_obj_t *s_app_title;
+lv_obj_t *s_grid;
+lv_obj_t *s_frame;
 lv_obj_t *s_clock;
-lv_obj_t *s_page_number;
-lv_obj_t *s_icon;
-passport_app_id_t s_icon_id = APP_ID_COUNT;
-uint32_t s_icon_color = 0;
+lv_obj_t *s_page_label;
+lv_obj_t *s_tile_labels[kMaxTiles];
+passport_app_id_t s_tile_ids[kMaxTiles];
+uint32_t s_tile_colors[kMaxTiles];
+size_t s_tile_count;
 lv_obj_t *s_wifi_bars[3];
 ui_pixel_battery_t s_battery;
 size_t s_selected_index;
+size_t s_page;
 
-void draw_catalogue_stage(lv_event_t *event) {
-    pixel_scene::Ink ink(event);
+const char *app_chinese_name(passport_app_id_t id);
+
+const char *short_name(passport_app_id_t id) {
+    // 3 列网格每格 68px，16px 中文只能放 4 个字。这里只缩短“显示名”，
+    // 完整名称仍以注册表为准；设置页和语音控制不受影响。
+    switch (id) {
+        case APP_ID_NETEASE: return "网易云";
+        case APP_ID_TETRIS: return "俄罗斯";
+        case APP_ID_GAME: return "狗叫";
+        case APP_ID_SOUND_JUMP: return "跳一跳";
+        case APP_ID_REMINDERS: return "提醒";
+        case APP_ID_POMODORO: return "番茄钟";
+        default: return app_chinese_name(id);
+    }
+}
+
+uint32_t icon_color(passport_app_id_t id) {
+    uint32_t color = kPhos;
     if (ui_theme_is_studio()) {
-        ink.rbox(0, 0, 216, 146, UI_SURFACE, 10, UI_BORDER, 1);
-        ink.rbox(14, 12, 24, 4, s_icon_color ? s_icon_color : UI_ACCENT, 2);
-        ink.rbox(74, 28, 68, 68, UI_SURFACE_ALT, 10);
-        return;
+        switch (id) {
+            case APP_ID_XIAOZHI: case APP_ID_MUSE: color = UI_ACCENT; break;
+            case APP_ID_RADIO: case APP_ID_VOICE: case APP_ID_TETRIS: color = UI_SECONDARY; break;
+            case APP_ID_AUDIOBOOK: case APP_ID_GAME: color = UI_TERTIARY; break;
+            case APP_ID_PODCAST: case APP_ID_REMINDERS: color = UI_WARNING; break;
+            case APP_ID_NETEASE: case APP_ID_POMODORO: color = UI_DANGER; break;
+            case APP_ID_STOPWATCH: case APP_ID_LISTS: case APP_ID_SOUND_JUMP: case APP_ID_TOTP:
+                color = UI_SUCCESS; break;
+            default: color = UI_TEXT; break;
+        }
+    } else if (ui_theme_is_multicolor()) {
+        switch (id) {
+            case APP_ID_RADIO: case APP_ID_GAME: case APP_ID_POMODORO: color = UI_TERTIARY; break;
+            case APP_ID_VOICE: case APP_ID_TETRIS: case APP_ID_TOTP: color = UI_SECONDARY; break;
+            case APP_ID_XIAOZHI: case APP_ID_STOPWATCH: case APP_ID_LISTS: color = UI_SUCCESS; break;
+            case APP_ID_REMINDERS: case APP_ID_AUDIOBOOK: color = UI_WARNING; break;
+            case APP_ID_NETEASE: color = UI_DANGER; break;
+            default: break;
+        }
     }
-    // A single ticket: notched corners and one accent tab. The page number in
-    // the corner is the only position cue, so no brackets or pager dots.
-    ink.box(0, 0, 216, 146, UI_SURFACE);
-    for (int x : {0, 210}) {
-        ink.box(x, 0, 6, 6, UI_BG); ink.box(x, 140, 6, 6, UI_BG);
-    }
-    ink.box(14, 12, 14, 2, UI_ACCENT);
+    return color;
 }
 
-// Up/down neighbours read as a wheel: a 7x4 pixel chevron before the name.
-void draw_neighbour_chevron(lv_event_t *event) {
-    auto *label = static_cast<lv_obj_t *>(lv_event_get_target(event));
-    const char *text = lv_label_get_text(label);
-    if (!text || !text[0]) return;
-    lv_point_t size;
-    lv_text_get_size(&size, text, lv_obj_get_style_text_font(label, LV_PART_MAIN), 0, 0,
-                     LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    const int w = lv_obj_get_width(label);
-    const int x = (w - size.x) / 2 - 14;
-    const bool up = lv_event_get_user_data(event) != nullptr;
-    pixel_scene::Ink ink(event);
-    for (int row = 0; row < 4; ++row) {
-        const int half = up ? row : 3 - row;
-        ink.box(x + 3 - half, 8 + row, 1 + half * 2, 1, UI_BORDER);
-    }
+void set_x_anim(void *obj, int32_t value) { lv_obj_set_x(static_cast<lv_obj_t *>(obj), value); }
+void set_y_anim(void *obj, int32_t value) { lv_obj_set_y(static_cast<lv_obj_t *>(obj), value); }
+
+void animate_xy(lv_obj_t *obj, int x, int y, uint32_t ms) {
+    if (!obj) return;
+    lv_anim_delete(obj, set_x_anim);
+    lv_anim_delete(obj, set_y_anim);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, obj);
+    lv_anim_set_exec_cb(&anim, set_x_anim);
+    lv_anim_set_values(&anim, lv_obj_get_x(obj), x);
+    lv_anim_set_duration(&anim, ms);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, obj);
+    lv_anim_set_exec_cb(&anim, set_y_anim);
+    lv_anim_set_values(&anim, lv_obj_get_y(obj), y);
+    lv_anim_set_duration(&anim, ms);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
 }
+
 
 const char *app_chinese_name(passport_app_id_t id) {
     // 2026-09-13 修复(D1):名称原本在 launcher 里硬编码一份、在 passport_app_t
@@ -94,35 +138,11 @@ const char *app_chinese_name(passport_app_id_t id) {
     }
 }
 
-// Shared neon accents stay outside every application's 88x88 icon geometry.
-void draw_icon_accents(lv_event_t *event) {
-    auto *icon = static_cast<lv_obj_t *>(lv_event_get_target(event));
-    lv_area_t origin;
-    lv_obj_get_coords(icon, &origin);
-    lv_layer_t *layer = lv_event_get_layer(event);
-    lv_draw_rect_dsc_t paint;
-    lv_draw_rect_dsc_init(&paint);
-    paint.bg_opa = LV_OPA_COVER;
-    if (ui_theme_get() == UI_THEME_NEON) {
-        const lv_area_t traces[] = {
-            {origin.x1 + 2, origin.y1 + 12, origin.x1 + 3, origin.y1 + 31},
-            {origin.x1 + 2, origin.y1 + 7, origin.x1 + 15, origin.y1 + 8},
-            {origin.x2 - 18, origin.y2 - 5, origin.x2 - 2, origin.y2 - 4},
-            {origin.x2 - 5, origin.y2 - 19, origin.x2 - 4, origin.y2 - 9},
-        };
-        for (int i = 0; i < 4; ++i) {
-            paint.bg_color = lv_color_hex(i < 2 ? UI_ACCENT : UI_SECONDARY);
-            lv_draw_rect(layer, &paint, &traces[i]);
-        }
-    }
-}
-
-// One line-icon vocabulary: a 17x17 grid of 3px cells drawn in the app color,
-// strokes one cell wide, no fills or second tone. Each glyph is centered on
-// the grid, so new apps add one table entry instead of hand-placed strokes.
+// One line-icon vocabulary: a 17x17 grid of 2px cells drawn in the app color.
 constexpr int kGlyphCells = 17;
-constexpr int kGlyphCell = 3;
-constexpr int kGlyphOrigin = (kIconSize - kGlyphCells * kGlyphCell) / 2;
+constexpr int kGlyphCell = 2;
+constexpr int kGlyphOriginX = (kTileW - kGlyphCells * kGlyphCell) / 2;
+constexpr int kGlyphOriginY = 0;
 struct IconGlyph {
     passport_app_id_t id;
     const char *rows[kGlyphCells];
@@ -394,6 +414,25 @@ constexpr IconGlyph kIconGlyphs[] = {
         ".................",
         ".................",
     }},
+    {APP_ID_TOTP, {  // shield
+        ".................",
+        "...###########...",
+        "...#.........#...",
+        "...#.........#...",
+        "...#..###....#...",
+        "...#.........#...",
+        "...#.........#...",
+        "....#.......#....",
+        "....#.......#....",
+        ".....#.....#.....",
+        ".....#.....#.....",
+        "......#...#......",
+        ".......#.#.......",
+        "........#........",
+        ".................",
+        ".................",
+        ".................",
+    }},
     {APP_ID_SETTINGS, {  // sliders
         ".................",
         ".................",
@@ -415,97 +454,86 @@ constexpr IconGlyph kIconGlyphs[] = {
     }},
 };
 
-// The icon is drawn into its existing object; no per-part heap allocations.
-void draw_app_icon_event(lv_event_t *event) {
+// 图标画进磁贴自身；每个磁贴只多一个 label，不创建额外对象。
+void draw_tile_icon(lv_event_t *event) {
+    auto *obj = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    const size_t index = reinterpret_cast<uintptr_t>(lv_obj_get_user_data(obj));
+    if (index >= s_tile_count) return;
     const IconGlyph *glyph = nullptr;
-    for (const IconGlyph &g : kIconGlyphs)
-        if (g.id == s_icon_id) glyph = &g;
+    for (const IconGlyph &g : kIconGlyphs) {
+        if (g.id == s_tile_ids[index]) {
+            glyph = &g;
+            break;
+        }
+    }
     if (!glyph) return;
     pixel_scene::Ink ink(event);
     for (int y = 0; y < kGlyphCells; ++y) {
         const char *row = glyph->rows[y];
         for (int x = 0; x < kGlyphCells;) {
-            if (row[x] != '#') { ++x; continue; }
+            if (row[x] != '#') {
+                ++x;
+                continue;
+            }
             const int start = x;
             while (x < kGlyphCells && row[x] == '#') ++x;
-            ink.box(kGlyphOrigin + start * kGlyphCell, kGlyphOrigin + y * kGlyphCell,
-                    (x - start) * kGlyphCell, kGlyphCell, s_icon_color);
+            ink.box(kGlyphOriginX + start * kGlyphCell, kGlyphOriginY + y * kGlyphCell,
+                    (x - start) * kGlyphCell, kGlyphCell, s_tile_colors[index]);
         }
     }
 }
 
-void draw_app_icon(passport_app_id_t id, uint32_t color) {
-    s_icon_id = id;
-    s_icon_color = color;
-    lv_obj_invalidate(s_icon);
-}
-
-void update_card_content() {
-    const passport_app_t *app = app_registry_get_by_index(s_selected_index);
-    if (!app) return;
-    lv_obj_set_style_text_font(s_app_title, &ui_font_20, 0);
-    ui_pixel_text_color(s_app_title, UI_TEXT);
-    lv_label_set_text(s_app_title, app_chinese_name(app->id));
-    lv_label_set_text_fmt(s_page_number, "%02u / %02u", (unsigned)s_selected_index + 1,
-                          (unsigned)app_registry_get_count());
-    uint32_t color = kPhos;
-    if (ui_theme_is_studio()) {
-        switch (app->id) {
-            case APP_ID_XIAOZHI: case APP_ID_MUSE: color = UI_ACCENT; break;
-            case APP_ID_RADIO: case APP_ID_VOICE: case APP_ID_TETRIS: color = UI_SECONDARY; break;
-            case APP_ID_AUDIOBOOK: case APP_ID_GAME: color = UI_TERTIARY; break;
-            case APP_ID_PODCAST: case APP_ID_REMINDERS: color = UI_WARNING; break;
-            case APP_ID_NETEASE: case APP_ID_POMODORO: color = UI_DANGER; break;
-            case APP_ID_STOPWATCH: case APP_ID_LISTS: case APP_ID_SOUND_JUMP: color = UI_SUCCESS; break;
-            default: color = UI_TEXT; break;
-        }
-    } else if (ui_theme_is_multicolor()) {
-        switch (app->id) {
-            case APP_ID_RADIO: case APP_ID_GAME: case APP_ID_POMODORO: color = UI_TERTIARY; break;
-            case APP_ID_VOICE: case APP_ID_TETRIS: color = UI_SECONDARY; break;
-            case APP_ID_XIAOZHI: case APP_ID_STOPWATCH: case APP_ID_LISTS: color = UI_SUCCESS; break;
-            case APP_ID_REMINDERS: case APP_ID_AUDIOBOOK: color = UI_WARNING; break;
-            case APP_ID_NETEASE: color = UI_DANGER; break;
-            default: break;
-        }
+void slide_page(size_t page, bool animate) {
+    if (!s_grid) return;
+    const int target = -static_cast<int>(page) * kPageWidth;
+    lv_anim_delete(s_grid, set_x_anim);
+    if (!animate) {
+        lv_obj_set_x(s_grid, target);
+        return;
     }
-    draw_app_icon(app->id, color);
-    lv_obj_invalidate(s_card);
-
-    const size_t count = app_registry_get_count();
-    const auto *previous = app_registry_get_by_index((s_selected_index + count - 1) % count);
-    const auto *next = app_registry_get_by_index((s_selected_index + 1) % count);
-    ui_pixel_label_set_text(s_previous, previous ? app_chinese_name(previous->id) : "");
-    ui_pixel_label_set_text(s_next, next ? app_chinese_name(next->id) : "");
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, s_grid);
+    lv_anim_set_exec_cb(&anim, set_x_anim);
+    lv_anim_set_values(&anim, lv_obj_get_x(s_grid), target);
+    lv_anim_set_duration(&anim, 220);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
 }
 
-// Selection follows physical UP/DOWN: only the icon settles, text stays readable.
-// One 140ms animation, reset to the same resting position even on rapid repeats.
-void icon_y_anim(void *obj, int32_t v) { lv_obj_set_y((lv_obj_t *)obj, v); }
-
-void card_nudge(int dir) {
-    if (!s_icon) return;
-    lv_anim_delete(s_icon, icon_y_anim);
-    lv_anim_t b;
-    lv_anim_init(&b);
-    lv_anim_set_var(&b, s_icon);
-    lv_anim_set_exec_cb(&b, icon_y_anim);
-    lv_anim_set_values(&b, 18 - 6 * dir, 18);
-    lv_anim_set_duration(&b, 140);
-    lv_anim_set_path_cb(&b, lv_anim_path_ease_out);
-    lv_anim_start(&b);
-}
-
-lv_obj_t *block(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color) {
-    lv_obj_t *obj = lv_obj_create(parent);
-    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(obj, x, y);
-    lv_obj_set_size(obj, w, h);
-    lv_obj_set_style_radius(obj, 0, 0);
-    lv_obj_set_style_border_width(obj, 0, 0);
-    lv_obj_set_style_pad_all(obj, 0, 0);
-    lv_obj_set_style_bg_color(obj, lv_color_hex(color), 0);
-    return obj;
+void update_selection(bool animate) {
+    if (!s_tile_count) return;
+    s_selected_index %= s_tile_count;
+    const size_t page = s_selected_index / kPageSize;
+    const size_t slot = s_selected_index % kPageSize;
+    const int frame_x = static_cast<int>(page) * kPageWidth + kGridX +
+                        static_cast<int>(slot % kCols) * kTileStepX;
+    const int frame_y = static_cast<int>(slot / kCols) * kTileStepY;
+    const bool page_changed = page != s_page;
+    s_page = page;
+    if (page_changed) {
+        // 翻页时选中框直接落在新页，跟随整页一起滑入。
+        lv_anim_delete(s_frame, set_x_anim);
+        lv_anim_delete(s_frame, set_y_anim);
+        lv_obj_set_pos(s_frame, frame_x, frame_y);
+        slide_page(page, animate);
+    } else if (animate) {
+        animate_xy(s_frame, frame_x, frame_y, 150);
+    } else {
+        lv_anim_delete(s_frame, set_x_anim);
+        lv_anim_delete(s_frame, set_y_anim);
+        lv_obj_set_pos(s_frame, frame_x, frame_y);
+        slide_page(page, false);
+    }
+    for (size_t i = 0; i < s_tile_count; ++i) {
+        if (s_tile_labels[i])
+            ui_pixel_text_color(s_tile_labels[i], i == s_selected_index ? UI_TEXT : UI_TEXT_DIM);
+    }
+    char text[16];
+    const size_t pages = (s_tile_count + kPageSize - 1) / kPageSize;
+    std::snprintf(text, sizeof(text), "%u / %u", static_cast<unsigned>(page + 1),
+                  static_cast<unsigned>(pages));
+    ui_pixel_label_set_text(s_page_label, text);
 }
 
 }  // namespace
@@ -530,43 +558,60 @@ void launcher_ui_init(void) {
     ui_pixel_status_text_align(catalogue, 42, 40, LV_TEXT_ALIGN_LEFT);
     s_clock = ui_pixel_label(s_screen, "--:--", &lv_font_montserrat_14, UI_TEXT);
     ui_pixel_status_text_align(s_clock, 92, 56, LV_TEXT_ALIGN_CENTER);
-    s_previous = ui_pixel_label(s_screen, "", &buddy_font_16, UI_TEXT_DIM);
-    s_next = ui_pixel_label(s_screen, "", &buddy_font_16, UI_TEXT_DIM);
-    lv_obj_set_pos(s_previous, 12, 50); lv_obj_set_size(s_previous, 216, 22);
-    lv_obj_set_pos(s_next, 12, 242); lv_obj_set_size(s_next, 216, 22);
-    for (lv_obj_t *peek : {s_previous, s_next}) {
-        lv_obj_set_style_text_align(peek, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_opa(peek, LV_OPA_80, 0);
-        lv_label_set_long_mode(peek, LV_LABEL_LONG_DOT);
+    s_page_label = ui_pixel_label(s_screen, "", &lv_font_montserrat_14, UI_TEXT_DIM);
+    ui_pixel_status_text_align(s_page_label, 176, 52, LV_TEXT_ALIGN_RIGHT);
+
+    s_tile_count = app_registry_get_count();
+    if (s_tile_count > kMaxTiles) s_tile_count = kMaxTiles;
+    const size_t pages = s_tile_count ? (s_tile_count + kPageSize - 1) / kPageSize : 1;
+
+    s_grid = lv_obj_create(s_screen);
+    lv_obj_remove_style_all(s_grid);
+    lv_obj_set_pos(s_grid, 0, kGridY);
+    lv_obj_set_size(s_grid, static_cast<int>(pages) * kPageWidth, kRows * kTileStepY);
+    lv_obj_remove_flag(s_grid, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_frame = lv_obj_create(s_grid);
+    lv_obj_remove_style_all(s_frame);
+    lv_obj_set_size(s_frame, kTileW, kTileH);
+    lv_obj_remove_flag(s_frame, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(s_frame, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_frame, 1, 0);
+    lv_obj_set_style_border_color(s_frame, lv_color_hex(UI_ACCENT), 0);
+    lv_obj_set_style_radius(s_frame, ui_theme_is_studio() ? 10 : 0, 0);
+
+    for (size_t i = 0; i < s_tile_count; ++i) {
+        const passport_app_t *app = app_registry_get_by_index(i);
+        if (!app) break;
+        s_tile_ids[i] = app->id;
+        s_tile_colors[i] = icon_color(app->id);
+        const size_t page = i / kPageSize;
+        const size_t slot = i % kPageSize;
+        lv_obj_t *tile = lv_obj_create(s_grid);
+        lv_obj_remove_style_all(tile);
+        lv_obj_set_size(tile, kTileW, kTileH);
+        lv_obj_set_pos(tile, static_cast<int>(page) * kPageWidth + kGridX +
+                                 static_cast<int>(slot % kCols) * kTileStepX,
+                       static_cast<int>(slot / kCols) * kTileStepY);
+        lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_user_data(tile, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+        lv_obj_add_event_cb(tile, draw_tile_icon, LV_EVENT_DRAW_MAIN, nullptr);
+        s_tile_labels[i] = ui_pixel_label(tile, short_name(app->id), &buddy_font_16,
+                                          UI_TEXT_DIM);
+        lv_obj_set_pos(s_tile_labels[i], 0, 33);
+        lv_obj_set_size(s_tile_labels[i], kTileW, 20);
+        lv_obj_set_style_text_align(s_tile_labels[i], LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(s_tile_labels[i], LV_LABEL_LONG_DOT);
     }
-    lv_obj_add_event_cb(s_previous, draw_neighbour_chevron, LV_EVENT_DRAW_MAIN_END, s_previous);
-    lv_obj_add_event_cb(s_next, draw_neighbour_chevron, LV_EVENT_DRAW_MAIN_END, nullptr);
-    s_card = block(s_screen, 12, 84, 216, 146, kCardBg);
-    if (ui_theme_is_studio()) lv_obj_set_style_bg_opa(s_card, LV_OPA_TRANSP, 0);
-    lv_obj_add_event_cb(s_card, draw_catalogue_stage, LV_EVENT_DRAW_MAIN, nullptr);
-    s_page_number = ui_pixel_label(s_card, "", &lv_font_montserrat_14, UI_TEXT_DIM);
-    lv_obj_set_pos(s_page_number, 140, 6);
-    lv_obj_set_size(s_page_number, 64, 18);
-    lv_obj_set_style_text_align(s_page_number, LV_TEXT_ALIGN_RIGHT, 0);
-    s_icon = lv_obj_create(s_card);
-    lv_obj_remove_style_all(s_icon);
-    lv_obj_set_size(s_icon, kIconSize, kIconSize);
-    lv_obj_set_pos(s_icon, 64, 18);
-    lv_obj_remove_flag(s_icon, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(s_icon, draw_icon_accents, LV_EVENT_DRAW_MAIN, nullptr);
-    lv_obj_add_event_cb(s_icon, draw_app_icon_event, LV_EVENT_DRAW_MAIN, nullptr);
-    s_app_title = ui_pixel_label(s_card, "", &ui_font_20, UI_TEXT);
-    lv_obj_set_pos(s_app_title, 0, kTitleY); lv_obj_set_size(s_app_title, 216, 28);
-    lv_label_set_long_mode(s_app_title, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(s_app_title, LV_TEXT_ALIGN_CENTER, 0);
 
     ui_pixel_footer(s_screen, "上下选择 · 确定打开", "长按确定返回首页", &buddy_font_16);
 
-    update_card_content();
+    s_page = 0;
+    update_selection(false);
     launcher_ui_update_status();
     lv_scr_load(s_screen);
     bsp_lvgl_unlock();
-    ESP_LOGI(TAG, "Launcher UI initialized (travel instrument), %u apps", (unsigned)app_registry_get_count());
+    ESP_LOGI(TAG, "Launcher grid initialized, %u apps", (unsigned)s_tile_count);
 }
 
 void launcher_ui_show(void) {
@@ -575,7 +620,7 @@ void launcher_ui_show(void) {
         return;
     }
     bsp_lvgl_lock(-1);
-    update_card_content();
+    update_selection(false);
     launcher_ui_update_status();
     lv_scr_load(s_screen);
     bsp_lvgl_unlock();
@@ -587,11 +632,13 @@ void launcher_ui_hide(void) {
     bsp_lvgl_lock(-1);
     if (s_screen) lv_obj_delete(s_screen);
     s_screen = nullptr;
-    s_card = nullptr;
-    s_previous = s_next = nullptr;
-    s_app_title = nullptr;
-    s_page_number = nullptr;
-    s_icon = nullptr;
+    s_grid = nullptr;
+    s_frame = nullptr;
+    s_clock = nullptr;
+    s_page_label = nullptr;
+    s_tile_count = 0;
+    s_page = 0;
+    for (size_t i = 0; i < kMaxTiles; ++i) s_tile_labels[i] = nullptr;
     s_battery = {nullptr, nullptr};
     for (lv_obj_t *&bar : s_wifi_bars) bar = nullptr;
     bsp_lvgl_unlock();
@@ -614,23 +661,17 @@ void launcher_ui_update_status(void) {
 }
 
 void launcher_ui_on_key(uint8_t btn, app_btn_event_t event) {
-    if (event != BTN_EVT_CLICK && event != BTN_EVT_LONG) return;
-    const size_t count = app_registry_get_count();
-    if (!count) return;
+    if (event != BTN_EVT_CLICK || !s_tile_count) return;
 
-    if (btn == BSP_BTN_UP && event == BTN_EVT_CLICK) {
-        // Previous app: a short vertical icon cue, with text kept still.
-        s_selected_index = (s_selected_index + count - 1) % count;
+    if (btn == BSP_BTN_UP) {
+        s_selected_index = (s_selected_index + s_tile_count - 1) % s_tile_count;
         bsp_lvgl_lock(-1);
-        update_card_content();
-        card_nudge(1);
+        update_selection(true);
         bsp_lvgl_unlock();
-    } else if (btn == BSP_BTN_DOWN && event == BTN_EVT_CLICK) {
-        // Next app: reverse the same short cue.
-        s_selected_index = (s_selected_index + 1) % count;
+    } else if (btn == BSP_BTN_DOWN) {
+        s_selected_index = (s_selected_index + 1) % s_tile_count;
         bsp_lvgl_lock(-1);
-        update_card_content();
-        card_nudge(-1);
+        update_selection(true);
         bsp_lvgl_unlock();
     } else if (btn == BSP_BTN_OK) {
         const passport_app_t *app = app_registry_get_by_index(s_selected_index);

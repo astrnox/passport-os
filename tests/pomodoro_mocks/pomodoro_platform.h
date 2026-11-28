@@ -48,6 +48,18 @@ inline void lv_obj_set_pos(lv_obj_t*,int,int){}
 inline void lv_obj_set_size(lv_obj_t *p,int w,int){p->width=w;}
 inline void lv_obj_set_width(lv_obj_t *p,int w){p->width=w;}
 inline int lv_obj_get_width(lv_obj_t *p){return p->width;}
+struct lv_anim_t {};
+inline int32_t lv_anim_path_ease_out(const lv_anim_t*){return 0;}
+inline void lv_anim_delete(void*,void(*)(void*,int32_t)){}
+inline void lv_anim_init(lv_anim_t*){}
+inline void lv_anim_set_var(lv_anim_t*,void*){}
+inline void lv_anim_set_exec_cb(lv_anim_t*,void(*)(void*,int32_t)){}
+inline void lv_anim_set_values(lv_anim_t*,int32_t,int32_t){}
+inline void lv_anim_set_duration(lv_anim_t*,uint32_t){}
+inline void lv_anim_set_path_cb(lv_anim_t*,int32_t(*)(const lv_anim_t*)){}
+inline void lv_anim_start(lv_anim_t*){}
+inline void lv_obj_set_y(lv_obj_t*,int){}
+inline int lv_obj_get_y(lv_obj_t*){return 0;}
 inline void lv_obj_set_style_text_font(lv_obj_t*,const lv_font_t*,int){}
 inline void lv_obj_set_style_text_color(lv_obj_t*,uint32_t,int){}
 inline void lv_obj_set_style_text_align(lv_obj_t*,int,int){}

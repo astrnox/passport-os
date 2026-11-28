@@ -4,7 +4,7 @@
 
 **A small device worth keeping in your daily routine.**
 
-Community firmware for the FoloToy AI Passport, based on ESP32-C3 with 8 MB Flash. It brings fifteen apps and five visual themes together with shared settings, Wi-Fi setup, audio, battery reporting, and power management.
+Community firmware for the FoloToy AI Passport, based on ESP32-C3 with 8 MB Flash. It brings sixteen apps and five visual themes together with shared settings, Wi-Fi setup, audio, battery reporting, and power management.
 
 **Ask Xiaozhi to adjust the volume, switch themes, play music, podcasts or audiobooks, and set reminders on the device.**
 
@@ -49,7 +49,7 @@ You can also ask for today's AI news. Robot expressions and an audio waveform fo
 
 Voice tools require a network connection and Xiaozhi configuration. NetEase playback also depends on your account and available tracks; radio depends on the online directory. Opening another app or starting media playback ends the current Xiaozhi conversation. Double-press OK again for further voice control. The device must remain powered on for reminders to trigger.
 
-## Fifteen apps
+## Sixteen apps
 
 | App | What it does | Requirements |
 | --- | --- | --- |
@@ -62,6 +62,7 @@ Voice tools require a network connection and Xiaozhi configuration. NetEase play
 | NetEase Music | Search songs, play playlists and daily recommendations | Wi-Fi, your own NetEase account, and available APIs |
 | Reminders | One-time and recurring reminders, chimes, and snooze | Works offline; uses the device clock |
 | Lists | View, check off, and manage tasks | Works offline |
+| Authenticator | Store up to 6 2FA accounts, show 30-second codes with a countdown ring | Works offline; add accounts from phone setup |
 | Muse | Send voice messages and read replies on screen | Phone pairing, your own account, and a working network |
 | Why Barking | A sound-controlled game | Works offline |
 | Sound Jump | Longer sounds jump farther; release your voice to jump | Works offline |

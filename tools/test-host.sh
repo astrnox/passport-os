@@ -29,6 +29,9 @@ done
     tests/test_ui_pixel_math.c main/apps/voice/ui_pixel_math.c -o "$test_dir/math"
 "$test_dir/math"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+    tests/test_totp.c main/apps/totp/totp_core.c -o "$test_dir/totp"
+"$test_dir/totp"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
     tests/test_tetris.c main/apps/game/tetris_core.c -o "$test_dir/tetris"
 "$test_dir/tetris"
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -Imain \

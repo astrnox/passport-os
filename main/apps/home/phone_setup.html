@@ -168,6 +168,14 @@ input::file-selector-button{min-height:34px;border:0;background:var(--green);col
 <div class="proxy-settings"><p class="field-title">电脑代理（可选）</p><div class="pair proxy"><div><label for="museProxyHost">电脑 IP</label><input id="museProxyHost" inputmode="decimal" autocomplete="off" maxlength="15" placeholder="192.168.1.20" aria-label="电脑代理 IP"></div><div><label for="museProxyPort">端口</label><input id="museProxyPort" type="number" min="1" max="65535" inputmode="numeric" placeholder="7897" aria-label="代理端口"></div></div><p class="help">清空 IP 后保存即切回直连</p></div>
 <button id="useSavedMuse" type="button" class="secondary" hidden>使用已保存配置</button><button id="retryMuse" type="button" class="text-button" hidden>重新读取配置</button>
 <button id="saveMuse" type="button" class="secondary" disabled>保存 Muse 配置</button><p id="museStatus" class="status" role="status" aria-live="polite"></p></div></details>
+
+<details id="totpSection"><summary><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.5 3.1 7.7 7.5 9.5 4.4-1.8 7.5-5 7.5-9.5V6z"/><path d="M12 8v3.5M12 15h.01"/></svg></span>两步验证<small id="totpState">可选</small></summary><div class="detail-body">
+<p class="help">从验证器复制 otpauth:// 链接，或直接粘贴 Base32 密钥。仅支持 SHA-1、6/8 位、30 秒；密钥只保存在设备本地。</p>
+<div><label for="totpUri">账户链接或密钥</label><input id="totpUri" type="text" maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="otpauth://totp/... 或 JBSWY3DPEHPK3PXP"></div>
+<button id="addTotp" type="button" class="secondary">添加账户</button>
+<p id="totpStatus" class="status" role="status" aria-live="polite"></p>
+<div id="totpList" aria-label="已保存的验证器账户"></div>
+</div></details>
 </div>
 
 <div id="saveStatus" class="status" role="status" aria-live="polite"></div>
@@ -232,7 +240,8 @@ async function api(path,body){
    network_required:'请先连接 Wi-Fi，再完成设置。',busy:'正在处理连接，请稍等。',credentials:'请检查网络名称与密码长度。',
    storage_full:'设备存储空间不足，请先移除不需要的图片并保存，再添加新图片。',card_image:'图片格式不符合要求，请重新选择并压缩。',card_order:'图片列表未能保存，请重试。',
    avatar_size:'头像数据长度不匹配，请刷新设置页并重新选择图片。',avatar_recv:'头像传输中断，请保持连接设备热点后重试。',
-   avatar_store:j.code==='ESP_ERR_NO_MEM'?'设备内存不足，头像未保存，请稍后重试。':'头像未能写入设备，原头像已保留。请重试；若持续失败，请反馈此提示。'
+   avatar_store:j.code==='ESP_ERR_NO_MEM'?'设备内存不足，头像未保存，请稍后重试。':'头像未能写入设备，原头像已保留。请重试；若持续失败，请反馈此提示。',
+   totp_invalid:'链接或密钥无效，请确认是 otpauth:// 链接或 Base32 密钥。',totp_full:'最多保存 6 个账户，请先删除一个。',totp_duplicate:'这个账户已经添加过了。',totp_io:'设备未能保存，请重试。',totp_size:'内容过长，请只粘贴 otpauth:// 链接或密钥。'
   };
   const error=new Error(errors[j.error]||'设备未能保存，请重试。');
   error.code=j.error||'rejected';error.deviceCode=j.code||'';error.path=path;throw error;
@@ -589,5 +598,36 @@ $('copyVoiceTutorial').onclick=async()=>{
  say('voiceCopyStatus',copied?'教程链接已复制，请在电脑打开。':'请长按链接复制，再在电脑打开。');
  if(!copied){link.focus();link.select();link.setSelectionRange(0,url.length)}
 };
-load().finally(()=>loadMuse());
+let totpAccounts=[];
+function renderTotp(){
+ const box=$('totpList');box.replaceChildren();
+ totpAccounts.forEach((account,index)=>{
+  const row=document.createElement('div');
+  row.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid rgba(31,92,63,.15)';
+  const name=document.createElement('span');
+  name.textContent=account.label||'账户';
+  name.style.cssText='overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+  const remove=document.createElement('button');
+  remove.type='button';remove.className='text-button';remove.textContent='删除';
+  remove.onclick=()=>removeTotp(index);
+  row.append(name,remove);box.append(row);
+ });
+ $('totpState').textContent=totpAccounts.length?totpAccounts.length+' 个':'可选';
+}
+async function loadTotp(){try{const data=await api('/api/totp');totpAccounts=Array.isArray(data.accounts)?data.accounts:[];renderTotp()}catch(e){say('totpStatus','验证器账户读取失败，可稍后刷新重试。',true)}}
+async function addTotp(){
+ const text=$('totpUri').value.trim();
+ if(!text){say('totpStatus','请粘贴 otpauth:// 链接或 Base32 密钥。',true);return}
+ $('addTotp').disabled=true;
+ try{const data=await api('/api/totp',{uri:text});totpAccounts=Array.isArray(data.accounts)?data.accounts:[];renderTotp();$('totpUri').value='';say('totpStatus','已添加，设备端“验证器”里可见。')}
+ catch(e){say('totpStatus',e.message,true)}
+ finally{$('addTotp').disabled=false}
+}
+async function removeTotp(index){
+ if(!window.confirm('删除这个验证器账户？'))return;
+ try{const data=await api('/api/totp',{remove:index});totpAccounts=Array.isArray(data.accounts)?data.accounts:[];renderTotp();say('totpStatus','已删除。')}
+ catch(e){say('totpStatus',e.message,true)}
+}
+$('addTotp').onclick=()=>addTotp();
+load().finally(()=>{loadMuse();loadTotp()});
 </script></body></html>

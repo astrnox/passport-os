@@ -29,6 +29,43 @@ ui_pixel_battery_t s_battery{};
 lv_obj_t *s_wifi_bars[3] = {nullptr, nullptr, nullptr};
 uint64_t s_battery_updated_us, s_notice_until_us;
 bool s_reset_confirm;
+uint8_t s_shown_phase = 0xFF;
+
+void set_width_anim(void *obj, int32_t value) {
+    lv_obj_set_width(static_cast<lv_obj_t *>(obj), value);
+}
+void set_y_anim(void *obj, int32_t value) {
+    lv_obj_set_y(static_cast<lv_obj_t *>(obj), value);
+}
+
+// 进度条每秒只走 0.1~0.3px；用 900ms 缓动把每个目标值补间成连续滑动。
+void glide_width(lv_obj_t *obj, int target, uint32_t ms) {
+    if (!obj) return;
+    lv_anim_delete(obj, set_width_anim);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, obj);
+    lv_anim_set_exec_cb(&anim, set_width_anim);
+    lv_anim_set_values(&anim, lv_obj_get_width(obj), target);
+    lv_anim_set_duration(&anim, ms);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
+}
+
+// 阶段切换时让大号时间从下方滑入，避免数字直接跳变。
+void slide_time_in() {
+    if (!s_time) return;
+    lv_anim_delete(s_time, set_y_anim);
+    lv_obj_set_y(s_time, 96);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, s_time);
+    lv_anim_set_exec_cb(&anim, set_y_anim);
+    lv_anim_set_values(&anim, 96, 90);
+    lv_anim_set_duration(&anim, 180);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
+}
 
 const char *phase_name(uint8_t phase) {
     if (phase == POMODORO_SHORT_BREAK) return "短休息";
@@ -109,7 +146,11 @@ void refresh() {
     const uint64_t left = pomodoro_remaining_us(&s_clock, now);
     const int width = static_cast<int>((total - (left < total ? left : total)) * kProgressWidth / total);
     lv_obj_set_flag(s_progress, LV_OBJ_FLAG_HIDDEN, width == 0);
-    if (width && lv_obj_get_width(s_progress) != width) lv_obj_set_width(s_progress, width);
+    if (width && lv_obj_get_width(s_progress) != width) glide_width(s_progress, width, 900);
+    if (s_clock.phase != s_shown_phase) {
+        s_shown_phase = s_clock.phase;
+        slide_time_in();
+    }
     ui_pixel_bg_color(s_progress, accent);
     if (!s_battery_updated_us || now - s_battery_updated_us >= 5000000ULL) {
         ui_pixel_battery_set(&s_battery, bsp_battery_soc());
@@ -145,6 +186,7 @@ void start() {
     s_count = label("", &buddy_font_16, UI_TEXT_DIM, 12, 233, 216, 24);
     s_primary = ui_pixel_footer(s_screen, "", "长按确定返回", &buddy_font_16);
     s_battery_updated_us = 0;
+    s_shown_phase = s_clock.phase;
     refresh();
     lv_screen_load(s_screen);
     s_timer = lv_timer_create(tick, 1000, nullptr);
